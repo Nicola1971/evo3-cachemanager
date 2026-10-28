@@ -1,34 +1,36 @@
 <?php
 /**
- * EvoCacheManager - endpoint AJAX
- * Compatibile Evolution CMS 1.4.x / PHP 7.4 – 8.4
+ * Evo3CacheManager - endpoint AJAX
+ * Evolution CMS 3.x / PHP 8.1+
  */
+
+use EvolutionCMS\Models\SiteContent;
+
 if (!isset($_POST['fun'])) {
     die('What are you doing? Get out of here!');
 }
 
 $fun  = (string)$_POST['fun'];
-$part = isset($_POST['part']) ? max(1, (int)$_POST['part']) : 2;
+$part = max(1, (int)($_POST['part'] ?? 2));
 
-// Qualsiasi output (warning, deprecation del core su PHP 8.x) finisce nel buffer
-// e viene scartato prima di stampare il JSON.
+// Qualsiasi output indesiderato (warning, deprecation) viene scartato prima del JSON
 ob_start();
 
 define('MODX_API_MODE', true);
-include_once dirname(__FILE__) . '/../../../index.php';
+include_once dirname(__DIR__, 3) . '/index.php';
 
-$modx->db->connect();
-if (empty($modx->config)) {
-    $modx->getSettings();
+$modx = function_exists('evo') ? evo() : ($modx ?? null);
+if (!$modx) {
+    ecm_output(['error' => 'Evolution CMS bootstrap failed'], 500);
 }
 
-if (!isset($_SERVER['HTTP_X_REQUESTED_WITH']) || strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) !== 'xmlhttprequest') {
-    $modx->sendRedirect($modx->config['site_url']);
+if (strtolower($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') !== 'xmlhttprequest') {
+    ecm_output(['error' => 'bad request'], 400);
 }
 
 // Solo utenti loggati al manager
-if (empty($_SESSION['mgrInternalKey'])) {
-    ecm_output(array('error' => 'not authorized'), 403);
+if (!$modx->getLoginUserID('mgr')) {
+    ecm_output(['error' => 'not authorized'], 403);
 }
 
 @set_time_limit(600);
@@ -36,7 +38,7 @@ if (empty($_SESSION['mgrInternalKey'])) {
 /**
  * Pulisce il buffer e invia la risposta JSON
  */
-function ecm_output(array $data, $status = 200)
+function ecm_output(array $data, int $status = 200): never
 {
     while (ob_get_level() > 0) {
         ob_end_clean();
@@ -49,35 +51,49 @@ function ecm_output(array $data, $status = 200)
     exit;
 }
 
-if ($fun === 'get' || $fun === 'init') {
-    $cache_folder = MODX_BASE_PATH . $modx->getCacheFolder();
-
-    $res = $modx->db->select(
-        'id',
-        $modx->getFullTableName('site_content'),
-        "cacheable = '1' AND type = 'document' AND published = '1' AND template <> '0' AND deleted = '0' AND privateweb = '0' AND privatemgr = '0'"
-    );
-
-    $all_docs = array();
-    while ($line = $modx->db->getRow($res)) {
-        $all_docs[] = (int)$line['id'];
+/**
+ * Restituisce gli ID dei documenti presenti nella cache delle pagine.
+ * In Evo 3 i file sono in core/storage/bootstrap/docid_{id}[_{hash}].pageCache.php
+ */
+function ecm_cached_ids($modx): array
+{
+    if (method_exists($modx, 'getHashFile')) {
+        $pattern = $modx->getHashFile('*');
+    } elseif (defined('EVO_STORAGE_PATH')) {
+        $pattern = EVO_STORAGE_PATH . 'bootstrap/docid_*.pageCache.php';
+    } else {
+        $pattern = MODX_BASE_PATH . 'assets/cache/docid_*.pageCache.php';
     }
-    $count_all_docs = count($all_docs);
 
-    // ID dei documenti già in cache (docid_12_xxxx.pageCache.php -> 12)
-    $cached = array();
-    $files  = glob($cache_folder . 'docid_*');
-    if (is_array($files)) {
-        foreach ($files as $file) {
-            if (preg_match('/^docid_(\d+)/', basename($file), $m)) {
-                $cached[] = (int)$m[1];
-            }
+    $ids = [];
+    foreach (glob($pattern) ?: [] as $file) {
+        if (preg_match('/^docid_(\d+)/', basename($file), $m)) {
+            $ids[] = (int)$m[1];
         }
     }
+    return $ids;
+}
 
-    foreach (array('error_page', 'unauthorized_page', 'site_unavailable_page') as $key) {
-        if (!empty($modx->config[$key])) {
-            $cached[] = (int)$modx->config[$key];
+if ($fun === 'get' || $fun === 'init') {
+    $all_docs = SiteContent::query()
+        ->where('cacheable', 1)
+        ->where('type', 'document')
+        ->where('published', 1)
+        ->where('template', '<>', 0)
+        ->where('deleted', 0)
+        ->where('privateweb', 0)
+        ->where('privatemgr', 0)
+        ->pluck('id')
+        ->map(fn ($id) => (int)$id)
+        ->all();
+
+    $count_all_docs = count($all_docs);
+
+    $cached = ecm_cached_ids($modx);
+    foreach (['error_page', 'unauthorized_page', 'site_unavailable_page'] as $key) {
+        $value = (int)$modx->getConfig($key);
+        if ($value > 0) {
+            $cached[] = $value;
         }
     }
 
@@ -86,39 +102,38 @@ if ($fun === 'get' || $fun === 'init') {
     $has_curl          = function_exists('curl_init');
 
     if ($fun === 'get' && $has_curl) {
-        while ($part > 0 && !empty($no_cached_docs)) {
+        while ($part > 0 && $no_cached_docs !== []) {
             $id = array_pop($no_cached_docs);
             $part--;
             $count_cached_docs++;
 
             $ch = curl_init();
-            curl_setopt($ch, CURLOPT_URL, $modx->makeUrl($id, '', '', 'full'));
-            curl_setopt($ch, CURLOPT_HEADER, true);
-            curl_setopt($ch, CURLOPT_NOBODY, true);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-            curl_setopt($ch, CURLOPT_TIMEOUT, 10);
+            curl_setopt_array($ch, [
+                CURLOPT_URL            => $modx->makeUrl($id, '', '', 'full'),
+                CURLOPT_HEADER         => true,
+                CURLOPT_NOBODY         => true,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_TIMEOUT        => 10,
+            ]);
             curl_exec($ch);
-            if (PHP_VERSION_ID < 80000) {
-                curl_close($ch); // da PHP 8 non serve (e in 8.5 è deprecata)
-            }
             unset($ch);
         }
     }
 
     $perc = $count_all_docs > 0 ? (int)floor($count_cached_docs / $count_all_docs * 100) : 100;
 
-    ecm_output(array(
+    ecm_output([
         'count_cached_docs' => $count_cached_docs,
         'count_all_docs'    => $count_all_docs,
         'perc'              => $perc,
         'do'                => ($count_cached_docs < $count_all_docs) && $has_curl,
-    ));
+    ]);
 }
 
 if ($fun === 'clear') {
     $modx->clearCache('full');
-    ecm_output(array('result' => true));
+    ecm_output(['result' => true]);
 }
 
-ecm_output(array('error' => 'unknown action'), 400);
+ecm_output(['error' => 'unknown action'], 400);
