@@ -4,8 +4,6 @@
  * Evolution CMS 3.x / PHP 8.1+
  */
 
-use EvolutionCMS\Models\SiteContent;
-
 if (!isset($_POST['fun'])) {
     die('What are you doing? Get out of here!');
 }
@@ -33,6 +31,8 @@ if (!$modx->getLoginUserID('mgr')) {
     ecm_output(['error' => 'not authorized'], 403);
 }
 
+require_once __DIR__ . '/evo3cachemanager.functions.php';
+
 @set_time_limit(600);
 
 /**
@@ -51,73 +51,22 @@ function ecm_output(array $data, int $status = 200): never
     exit;
 }
 
-/**
- * Restituisce gli ID dei documenti presenti nella cache delle pagine.
- * In Evo 3 i file sono in core/storage/bootstrap/docid_{id}[_{hash}].pageCache.php
- */
-function ecm_cached_ids($modx): array
-{
-    if (method_exists($modx, 'getHashFile')) {
-        $pattern = $modx->getHashFile('*');
-    } elseif (defined('EVO_STORAGE_PATH')) {
-        $pattern = EVO_STORAGE_PATH . 'bootstrap/docid_*.pageCache.php';
-    } else {
-        $pattern = MODX_BASE_PATH . 'assets/cache/docid_*.pageCache.php';
-    }
-
-    $ids = [];
-    foreach (glob($pattern) ?: [] as $file) {
-        if (preg_match('/^docid_(\d+)/', basename($file), $m)) {
-            $ids[] = (int)$m[1];
-        }
-    }
-    return $ids;
-}
-
 if ($fun === 'get' || $fun === 'init') {
-    $all_docs = SiteContent::query()
-        ->where('cacheable', 1)
-        ->where('type', 'document')
-        ->where('published', 1)
-        ->where('template', '<>', 0)
-        ->where('deleted', 0)
-        ->where('privateweb', 0)
-        ->where('privatemgr', 0)
-        ->pluck('id')
-        ->map(fn ($id) => (int)$id)
-        ->all();
-
-    $count_all_docs = count($all_docs);
-
-    $cached = ecm_cached_ids($modx);
-    foreach (['error_page', 'unauthorized_page', 'site_unavailable_page'] as $key) {
-        $value = (int)$modx->getConfig($key);
-        if ($value > 0) {
-            $cached[] = $value;
-        }
-    }
-
-    $no_cached_docs    = array_values(array_diff($all_docs, $cached));
+    $all_docs          = ecm_cacheable_docs();
+    $count_all_docs    = count($all_docs);
+    $no_cached_docs    = array_values(array_diff($all_docs, ecm_cached_docs($modx)));
     $count_cached_docs = $count_all_docs - count($no_cached_docs);
     $has_curl          = function_exists('curl_init');
 
     if ($fun === 'get' && $has_curl) {
+        $ch = ecm_curl();
         while ($part > 0 && $no_cached_docs !== []) {
             $id = array_pop($no_cached_docs);
             $part--;
             $count_cached_docs++;
 
-            $ch = curl_init();
-            curl_setopt_array($ch, [
-                CURLOPT_URL            => $modx->makeUrl($id, '', '', 'full'),
-                CURLOPT_HEADER         => true,
-                CURLOPT_NOBODY         => true,
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_FOLLOWLOCATION => true,
-                CURLOPT_TIMEOUT        => 10,
-            ]);
+            curl_setopt($ch, CURLOPT_URL, $modx->makeUrl($id, '', '', 'full'));
             curl_exec($ch);
-            unset($ch);
         }
     }
 
