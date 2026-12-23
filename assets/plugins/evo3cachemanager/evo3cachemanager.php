@@ -1,10 +1,7 @@
 <?php
 /**
- * Evo3CacheManager - cache al logout e widget della dashboard
- * Evolution CMS 3.1 CE e 3.5 / PHP 8.1+
- *
- * Evolution 3.5 blocca le richieste dirette ai file .php in assets/ (regola in .htaccess):
- * le chiamate del widget e il lavoro in background passano quindi dagli eventi del CMS.
+ * Evo3CacheManager - widget della dashboard
+ * Evolution CMS 3.x / PHP 8.1+
  */
 if (!defined('MODX_BASE_PATH')) {
     die('What are you doing? Get out of here!');
@@ -12,28 +9,13 @@ if (!defined('MODX_BASE_PATH')) {
 
 $e = &$modx->event;
 
-// Logout dal manager (azione 8): la cache si crea in background, dopo aver inviato la risposta.
-// Non si usano gli eventi di logout: cambiano nome tra 3.1 (OnUserLogout) e 3.5 (OnManagerLogout),
-// e su un sito passato dalla 3.1 CE alla 3.5 quello giusto manca nella tabella degli eventi.
-if ($e->name === 'OnManagerPageInit' && (int)($action ?? 0) === 8) {
-    if (($cacheOnLogout ?? 'No') === 'Yes' && $modx->getLoginUserID('mgr')) {
+// Logout dal manager: la cache si crea in background, dopo aver inviato la risposta.
+// OnUserLogout scatta anche al logout degli utenti web dal sito, che va ignorato.
+if ($e->name === 'OnUserLogout') {
+    if (($cacheOnLogout ?? 'No') === 'Yes' && defined('IN_MANAGER_MODE') && IN_MANAGER_MODE) {
         require_once __DIR__ . '/evo3cachemanager.functions.php';
         ecm_schedule_background_cache($modx);
     }
-    return;
-}
-
-// Lavoro in background avviato al logout: arriva come pagina inesistente del sito
-if ($e->name === 'OnPageNotFound') {
-    if (isset($_POST['ecm3_token']) && is_string($_POST['ecm3_token'])) {
-        require __DIR__ . '/evo3cachemanager.worker.php';
-    }
-    return;
-}
-
-// Pulsanti del widget (il token CSRF è già stato verificato dal manager)
-if ($e->name === 'OnManagerPageInit' && isset($_POST['ecm3_fun'])) {
-    require __DIR__ . '/evo3cachemanager.ajax.php';
     return;
 }
 
@@ -62,8 +44,7 @@ $wdgVisibility = (string)($wdgVisibility ?? 'All');
 $ThisRole      = trim((string)($ThisRole ?? ''));
 $ThisUser      = trim((string)($ThisUser ?? ''));
 
-if ($wdgVisibility === 'Hidden'
-    || ($wdgVisibility === 'AdminOnly' && $role !== '1')
+if (($wdgVisibility === 'AdminOnly' && $role !== '1')
     || ($wdgVisibility === 'AdminExcluded' && $role === '1')
     || ($wdgVisibility === 'ThisRoleOnly' && $role !== $ThisRole)
     || ($wdgVisibility === 'ThisUserOnly' && $user !== $ThisUser)
@@ -74,7 +55,7 @@ if ($wdgVisibility === 'Hidden'
 // --- Percorsi ---
 $pluginDir  = 'assets/plugins/evo3cachemanager/';
 $pluginPath = MODX_BASE_PATH . $pluginDir;
-$ajaxUrl    = MODX_MANAGER_URL . 'index.php?a=2';
+$ajaxUrl    = MODX_BASE_URL . $pluginDir . 'ajaxevocachemanager.php';
 
 // --- Lingua (Evo 3 usa codici brevi: it, en, ru…) ---
 $ecm_lang = [];
@@ -97,17 +78,9 @@ $js = fn ($v) => json_encode($v, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HE
 $jsConfig = $js([
     'url'  => $ajaxUrl,
     'part' => $part,
-    'token' => csrf_token(),
     'lang' => [
         'create' => $ecm_lang['create'] ?? 'Create',
         'stop'   => $ecm_lang['stop'] ?? 'Stop',
-        'from_files' => $ecm_lang['from_files'],
-        'disabled'   => $ecm_lang['disabled'],
-        'offline'    => $ecm_lang['offline'],
-        'error'      => $ecm_lang['error'],
-        'skipped'    => $ecm_lang['skipped'],
-        'redirect'   => $ecm_lang['redirect'],
-        'not_saved'  => $ecm_lang['not_saved'],
     ],
 ]);
 
@@ -119,8 +92,6 @@ $body = <<<HTML
         .ecm3 .ecm-bar.striped { background-image:linear-gradient(45deg,rgba(255,255,255,.15) 25%,transparent 25%,transparent 50%,rgba(255,255,255,.15) 50%,rgba(255,255,255,.15) 75%,transparent 75%,transparent); background-size:1rem 1rem; }
         .ecm3 .ecm-bar.active { animation:ecm3-stripes 1s linear infinite; }
         @keyframes ecm3-stripes { from { background-position:1rem 0; } to { background-position:0 0; } }
-        .ecm3 .ecm-notes { max-height:12rem; overflow:auto; }
-        .ecm3 .ecm-notes div { margin-top:.5rem; }
         .ecm3 .ecm-actions { display:flex; flex-wrap:wrap; gap:.25rem; }
     </style>
     <div class="sectionBody">
@@ -145,17 +116,16 @@ $body = <<<HTML
                 <i class="fa fa-trash" aria-hidden="true"></i> {$h($ecm_lang['clear'] ?? 'Clear')}
             </button>
         </div>
-        <div id="ecm_notes" class="ecm-notes"></div>
     </div>
     <script>
     (function () {
         var cfg = {$jsConfig};
-        var running = false, after = 0, skipped = [], error = '';
+        var running = false, lastCached = null;
         var el = function (id) { return document.getElementById(id); };
         var bar = el('ecm_progress_bar'), btn = el('ecm_play_stop');
 
         function request(fun, extra) {
-            var params = new URLSearchParams(Object.assign({ ecm3_fun: fun, _token: cfg.token }, extra || {}));
+            var params = new URLSearchParams(Object.assign({ fun: fun }, extra || {}));
             return fetch(cfg.url, {
                 method: 'POST',
                 credentials: 'same-origin',
@@ -178,25 +148,6 @@ $body = <<<HTML
             bar.style.width = res.perc + '%';
             bar.style.backgroundColor = color;
             bar.setAttribute('aria-valuenow', res.perc);
-            notes(res);
-        }
-
-        function notes(res) {
-            var box = el('ecm_notes');
-            var add = function (text) { var d = document.createElement('div'); d.textContent = text; box.appendChild(d); };
-            box.textContent = '';
-            if (!res.enabled) { add(cfg.lang.disabled); }
-            if (!res.online) { add(cfg.lang.offline); }
-            if (error) { add(cfg.lang.error + ' ' + error); }
-            if (res.from_files > 0) { add(cfg.lang.from_files + ' ' + res.from_files); }
-            if (skipped.length) {
-                add(cfg.lang.skipped + ' ' + skipped.length);
-                skipped.forEach(function (p) {
-                    var why = p.reason === 'redirect' ? cfg.lang.redirect + ' ' + p.detail
-                        : p.reason === 'not_saved' ? cfg.lang.not_saved : p.detail;
-                    add(p.title + ' (' + p.id + '): ' + why);
-                });
-            }
         }
 
         function setRunning(on) {
@@ -209,12 +160,14 @@ $body = <<<HTML
 
         function step() {
             if (!running) { return; }
-            request('get', { part: cfg.part, after: after }).then(function (res) {
-                skipped = skipped.concat(res.skipped);
-                error = res.error;
+            request('get', { part: cfg.part }).then(function (res) {
                 render(res);
-                after = res.next;
-                if (after > 0) { step(); } else { setRunning(false); }
+                if (res.count_cached_docs < res.count_all_docs && res.count_cached_docs !== lastCached) {
+                    lastCached = res.count_cached_docs;
+                    step();
+                } else {
+                    setRunning(false);
+                }
             }).catch(function (err) { logError(err); setRunning(false); });
         }
 
@@ -222,12 +175,11 @@ $body = <<<HTML
 
         btn.addEventListener('click', function () {
             setRunning(!running);
-            if (running) { after = 0; skipped = []; error = ''; step(); }
+            if (running) { lastCached = null; step(); }
         });
-        el('ecm_refresh').addEventListener('click', function () { bar.style.width = '0%'; skipped = []; error = ''; init(); });
+        el('ecm_refresh').addEventListener('click', function () { bar.style.width = '0%'; init(); });
         el('ecm_clear').addEventListener('click', function () {
             bar.style.width = '0%';
-            skipped = []; error = '';
             request('clear').then(init).catch(logError);
         });
 

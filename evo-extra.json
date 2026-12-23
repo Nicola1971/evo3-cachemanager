@@ -3,6 +3,7 @@
   "type": "plugin",
   "name_in_evo": "Evo3CacheManager",
   "category": "Widgets",
-  "description": "Creates the site cache on manager logout and from an optional dashboard widget",
-  "author": "Nicola1971"
+  "description": "Evo 3 Dashboard widget to generate the site cache",
+  "author": "Nicola1971",
+  "image": "assets/plugins/evo3cachemanager/thumb.webp"
 }
