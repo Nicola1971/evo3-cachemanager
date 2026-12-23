@@ -1,5 +1,5 @@
 # Evo3CacheManager
-Dashboard widget to generate the site cache, for Evolution CMS 3.1 Community Edition (PHP 8.1+).
+Dashboard widget to generate the site cache, for Evolution CMS 3.x.
 
 It shows how many cacheable pages are already cached, and lets you create or clear the cache from the manager dashboard.
 
